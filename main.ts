@@ -1,124 +1,138 @@
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
 
-// Longest palindromic substring length for buf[start..end), by Manacher's
-// algorithm on raw bytes. Odd and even radii are computed separately, so no
-// sentinel characters are needed and lines may contain ^, # or $ freely.
-// d1 and d2 are scratch arrays reused across lines.
-function longestPalindrome(buf, start, end, d1, d2) {
+// Reused Manacher radius scratch, grown only when a longer line shows up.
+// Odd and even radii share the same backing store in two halves.
+let scratch = new Int32Array(8192);
+
+// Length of the longest palindromic substring in buf[start..end).
+// Odd and even centres are handled in one interleaved sweep, so a strong
+// result from either parity immediately prunes centres of the other.
+function longestPalindrome(buf: Buffer, start: number, end: number): number {
   const n = end - start;
   if (n <= 1) return n;
+  if (scratch.length < n * 2) {
+    let cap = scratch.length;
+    while (cap < n * 2) cap *= 2;
+    scratch = new Int32Array(cap);
+  }
+  const dOdd = scratch;
+  const evenBase = n;
   let best = 1;
 
-  // Odd lengths: d1[i] = number of palindromes centred at i, so the longest
-  // centred there has length 2 * d1[i] - 1.
-  let l = 0;
-  let r = -1;
+  // Rightmost reach (inclusive, line-relative) for each parity.
+  let oddL = 0;
+  let oddR = -1;
+  let evenL = 0;
+  let evenR = -1;
+
   for (let i = 0; i < n; i++) {
-    let k = i > r ? 1 : Math.min(d1[l + r - i], r - i + 1);
-    while (
-      i - k >= 0 &&
-      i + k < n &&
-      buf[start + i - k] === buf[start + i + k]
-    ) {
-      k++;
+    // Once the middle centre is behind us, a best of n - 1 cannot be
+    // beaten: the only longer length is n itself, and its centre has
+    // already been checked. Nothing later can change the answer.
+    if (best === n - 1 && i > (n >> 1)) return best;
+
+    const fromLeft = i;
+    const fromRight = n - 1 - i;
+    const nearer = fromLeft < fromRight ? fromLeft : fromRight;
+    const centre = start + i;
+
+    // Past the middle the ceiling only shrinks. Once neither parity can
+    // beat the current best, no later centre can either.
+    if (i > nearer && 2 * nearer + 1 <= best && 2 * (nearer + 1) <= best) {
+      break;
     }
-    d1[i] = k;
-    const len = 2 * k - 1;
-    if (len > best) {
-      best = len;
-      if (best === n) return best;
+
+    // Odd centre at i: longest possible here is 2 * nearer + 1.
+    if (2 * nearer + 1 > best) {
+      let k = i > oddR ? 1 : Math.min(dOdd[oddL + oddR - i], oddR - i + 1);
+      while (i - k >= 0 && i + k < n && buf[centre - k] === buf[centre + k]) {
+        k++;
+      }
+      dOdd[i] = k;
+      const len = 2 * k - 1;
+      if (len > best) {
+        best = len;
+        if (best === n) return best;
+      }
+      if (i + k - 1 > oddR) {
+        oddL = i - k + 1;
+        oddR = i + k - 1;
+      }
+    } else {
+      // Pruned. Radius 1 is always true, so later mirror lookups that
+      // land on this centre stay safe, just less far-reaching.
+      dOdd[i] = 1;
     }
-    if (i + k - 1 > r) {
-      l = i - k + 1;
-      r = i + k - 1;
+
+    // Even centre between i - 1 and i: ceiling is 2 * min(i, n - i).
+    const evenNear = i < n - i ? i : n - i;
+    if (2 * evenNear > best) {
+      let k =
+        i > evenR
+          ? 0
+          : Math.min(scratch[evenBase + evenL + evenR - i + 1], evenR - i + 1);
+      while (
+        i - k - 1 >= 0 &&
+        i + k < n &&
+        buf[centre - k - 1] === buf[centre + k]
+      ) {
+        k++;
+      }
+      scratch[evenBase + i] = k;
+      const len = 2 * k;
+      if (len > best) {
+        best = len;
+        if (best === n) return best;
+      }
+      if (i + k - 1 > evenR) {
+        evenL = i - k;
+        evenR = i + k - 1;
+      }
+    } else {
+      scratch[evenBase + i] = 0;
     }
   }
-
-  // On an odd-length line, n - 1 is the longest even length possible, so an
-  // odd result that already reaches it cannot be beaten.
-  if (best === n - 1 && n % 2 === 1) return best;
-
-  // Even lengths: d2[i] = radius of the longest palindrome centred between
-  // i - 1 and i, so its length is 2 * d2[i].
-  l = 0;
-  r = -1;
-  for (let i = 0; i < n; i++) {
-    let k = i > r ? 0 : Math.min(d2[l + r - i + 1], r - i + 1);
-    while (
-      i - k - 1 >= 0 &&
-      i + k < n &&
-      buf[start + i - k - 1] === buf[start + i + k]
-    ) {
-      k++;
-    }
-    d2[i] = k;
-    const len = 2 * k;
-    if (len > best) {
-      best = len;
-      if (best === n) return best;
-    }
-    if (i + k - 1 > r) {
-      l = i - k;
-      r = i + k - 1;
-    }
-  }
-
   return best;
 }
 
-function solveFile(path) {
-  const buf = readFileSync(path);
-  const answers = [];
-
-  // First pass only to size the scratch arrays to the longest line.
-  let maxLine = 0;
+function solveFile(data: Buffer): string {
+  const answers: number[] = [];
   let lineStart = 0;
-  for (let i = 0; i < buf.length; i++) {
-    if (buf[i] === 10) {
-      if (i - lineStart > maxLine) maxLine = i - lineStart;
-      lineStart = i + 1;
-    }
+  // One scan over the buffer: each LF closes a line, and the bytes of
+  // that line are answered in place before moving on. No split copy.
+  for (;;) {
+    const lf = data.indexOf(10, lineStart);
+    if (lf === -1) break;
+    answers.push(longestPalindrome(data, lineStart, lf));
+    lineStart = lf + 1;
   }
-  if (buf.length - lineStart > maxLine) maxLine = buf.length - lineStart;
-
-  const d1 = new Int32Array(Math.max(maxLine, 1));
-  const d2 = new Int32Array(Math.max(maxLine, 1));
-
-  // Every line ends in LF. The piece after the final LF is not a line, so
-  // only LF-terminated pieces count, plus a trailing unterminated piece if
-  // the file somehow lacks its final LF.
-  lineStart = 0;
-  for (let i = 0; i < buf.length; i++) {
-    if (buf[i] === 10) {
-      answers.push(longestPalindrome(buf, lineStart, i, d1, d2));
-      lineStart = i + 1;
-    }
+  // A trailing piece with no LF is a line only when it holds something.
+  // After a final LF (or in an empty file) there is nothing left over.
+  if (lineStart < data.length) {
+    answers.push(longestPalindrome(data, lineStart, data.length));
   }
-  if (lineStart < buf.length) {
-    answers.push(longestPalindrome(buf, lineStart, buf.length, d1, d2));
-  }
-
   return answers.length === 0 ? "" : answers.join("\n") + "\n";
 }
 
-mkdirSync(outputDir, { recursive: true });
-let entries = [];
-try {
-  entries = readdirSync(inputDir, { withFileTypes: true });
-} catch {
-  // No input directory means no test file was handed over. There is nothing
-  // to answer, and exiting cleanly beats failing on an error.
-  entries = [];
+function main(): void {
+  if (!existsSync(inputDir)) return;
+  let names: string[];
+  try {
+    names = readdirSync(inputDir).filter((name) => name.endsWith(".in")).sort();
+  } catch {
+    return;
+  }
+  if (names.length === 0) return;
+  mkdirSync(outputDir, { recursive: true });
+  for (const name of names) {
+    const data = readFileSync(join(inputDir, name));
+    const outName = name.slice(0, -3) + ".out";
+    writeFileSync(join(outputDir, outName), solveFile(data));
+  }
 }
-const inputs = entries
-  .filter((entry) => entry.isFile() && entry.name.endsWith(".in"))
-  .map((entry) => entry.name)
-  .sort();
-for (const name of inputs) {
-  const id = name.slice(0, -3);
-  writeFileSync(join(outputDir, id + ".out"), solveFile(join(inputDir, name)));
-}
+
+main();
